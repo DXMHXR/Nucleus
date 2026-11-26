@@ -37,6 +37,7 @@
 
 #include <jni.h>
 #include <windows.h>
+#include <stdarg.h> /* DIAG (#962): va_list for diagLog */
 
 /* ANGLE EGL entry points are resolved at runtime via GetProcAddress; we only
  * need the Khronos typedefs and the ANGLE-specific platform constants, so we
@@ -54,6 +55,53 @@ void *memset(void *dest, int c, size_t count) {
     unsigned char *p = (unsigned char *)dest;
     while (count--) *p++ = (unsigned char)c;
     return dest;
+}
+
+/* ================================================================== */
+/*  DIAG (#962): file logger, no CRT (wsprintfA + WriteFile).          */
+/*  Appends to %TEMP%\nucleus_tao_gl_diag.log. Behaviour unchanged.    */
+/* ================================================================== */
+
+static HANDLE sDiagFile = INVALID_HANDLE_VALUE;
+static volatile LONG sDiagOpened = 0;
+static DWORD sDiagT0 = 0;
+
+static void diagOpen(void) {
+    if (InterlockedCompareExchange(&sDiagOpened, 1, 0) != 0) return;
+    char path[MAX_PATH + 64];
+    DWORD n = GetTempPathA(MAX_PATH, path);
+    if (n == 0 || n > MAX_PATH) return;
+    lstrcatA(path, "nucleus_tao_gl_diag.log");
+    sDiagFile = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    sDiagT0 = GetTickCount();
+}
+
+static void diagLog(const char *fmt, ...) {
+    diagOpen();
+    if (sDiagFile == INVALID_HANDLE_VALUE) return;
+    char line[1100];
+    SYSTEMTIME st; GetLocalTime(&st);
+    int len = wsprintfA(line, "%02d:%02d:%02d.%03d pid=%lu +%lums ",
+        st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+        GetCurrentProcessId(), GetTickCount() - sDiagT0);
+    va_list ap; va_start(ap, fmt);
+    len += wvsprintfA(line + len, fmt, ap); /* wvsprintfA caps at 1024 chars */
+    va_end(ap);
+    line[len++] = '\r'; line[len++] = '\n';
+    DWORD written = 0;
+    WriteFile(sDiagFile, line, (DWORD)len, &written, NULL);
+}
+
+static void diagWindow(const char *tag, HWND parent, HWND child) {
+    RECT pc = {0}, cr = {0};
+    if (parent) GetClientRect(parent, &pc);
+    if (child) GetWindowRect(child, &cr);
+    diagLog("%s parent=%p vis=%d iconic=%d client=%ldx%ld child=%p vis=%d rect=%ld,%ld-%ld,%ld fg=%d",
+        tag, parent, parent ? IsWindowVisible(parent) : -1, parent ? IsIconic(parent) : -1,
+        pc.right - pc.left, pc.bottom - pc.top,
+        child, child ? IsWindowVisible(child) : -1,
+        cr.left, cr.top, cr.right, cr.bottom, GetForegroundWindow() == parent);
 }
 
 /* ================================================================== */
@@ -86,6 +134,10 @@ static PFNEGLSWAPBUFFERSPROC           pEglSwapBuffers           = NULL;
 static PFNEGLSWAPINTERVALPROC          pEglSwapInterval          = NULL;
 static PFNEGLDESTROYCONTEXTPROC        pEglDestroyContext        = NULL;
 static PFNEGLDESTROYSURFACEPROC        pEglDestroySurface        = NULL;
+static PFNEGLGETERRORPROC              pEglGetError              = NULL;
+static PFNEGLQUERYSURFACEPROC          pEglQuerySurface          = NULL;
+typedef unsigned int (APIENTRY *PFN_glGetGraphicsResetStatus)(void);
+static PFN_glGetGraphicsResetStatus    pglGetGraphicsResetStatus = NULL;
 static PFN_glViewport                  pglViewport               = NULL;
 static PFN_glClearColor                pglClearColor             = NULL;
 static PFN_glClear                     pglClear                  = NULL;
@@ -98,7 +150,7 @@ static void loadEgl(void) {
     /* The DLLs ship next to the other nucleus_tao_*.dll; the JVM side extracts
      * them and pre-loads libGLESv2/libEGL so they resolve by bare name here. */
     sLibEGL = LoadLibraryW(L"libEGL.dll");
-    if (!sLibEGL) return;
+    if (!sLibEGL) { diagLog("loadEgl FAILED LoadLibrary(libEGL) err=%lu", GetLastError()); return; }
     sLibGLESv2 = LoadLibraryW(L"libGLESv2.dll"); /* libEGL also pulls it in */
 
     pEglGetProcAddress      = (PFNEGLGETPROCADDRESSPROC)      GetProcAddress(sLibEGL, "eglGetProcAddress");
@@ -113,6 +165,8 @@ static void loadEgl(void) {
     pEglSwapInterval        = (PFNEGLSWAPINTERVALPROC)        GetProcAddress(sLibEGL, "eglSwapInterval");
     pEglDestroyContext      = (PFNEGLDESTROYCONTEXTPROC)      GetProcAddress(sLibEGL, "eglDestroyContext");
     pEglDestroySurface      = (PFNEGLDESTROYSURFACEPROC)      GetProcAddress(sLibEGL, "eglDestroySurface");
+    pEglGetError            = (PFNEGLGETERRORPROC)            GetProcAddress(sLibEGL, "eglGetError");
+    pEglQuerySurface        = (PFNEGLQUERYSURFACEPROC)        GetProcAddress(sLibEGL, "eglQuerySurface");
 
     pEglGetPlatformDisplayEXT = (PFNEGLGETPLATFORMDISPLAYEXTPROC)
         GetProcAddress(sLibEGL, "eglGetPlatformDisplayEXT");
@@ -132,7 +186,10 @@ static void loadEgl(void) {
         if (!pglClearColor) pglClearColor = (PFN_glClearColor) pEglGetProcAddress("glClearColor");
         if (!pglClear)      pglClear      = (PFN_glClear)      pEglGetProcAddress("glClear");
         if (!pglDisable)    pglDisable    = (PFN_glDisable)    pEglGetProcAddress("glDisable");
+        pglGetGraphicsResetStatus = (PFN_glGetGraphicsResetStatus) pEglGetProcAddress("glGetGraphicsResetStatusEXT");
     }
+    diagLog("loadEgl libEGL=%p libGLESv2=%p getError=%p querySurface=%p resetStatus=%p",
+        sLibEGL, sLibGLESv2, pEglGetError, pEglQuerySurface, pglGetGraphicsResetStatus);
 
     eglAvailable = (pEglInitialize && pEglChooseConfig && pEglCreateContext &&
                     pEglCreateWindowSurface && pEglMakeCurrent && pEglSwapBuffers &&
@@ -429,11 +486,15 @@ static GlAttachment *attachEgl(HWND hwnd) {
     };
     EGLDisplay dpy = EGL_NO_DISPLAY;
     EGLint major = 0, minor = 0;
+    diagWindow("attach:begin", hwnd, NULL);
     for (int i = 0; i < 2; ++i) {
         EGLDisplay d = angleD3D11Display(deviceTypes[i]);
-        if (d != EGL_NO_DISPLAY && pEglInitialize(d, &major, &minor)) { dpy = d; break; }
+        EGLBoolean ok = (d != EGL_NO_DISPLAY) ? pEglInitialize(d, &major, &minor) : EGL_FALSE;
+        diagLog("attach:display device=%s dpy=%p init=%d egl=%d.%d err=0x%x",
+            i == 0 ? "HARDWARE" : "WARP", d, ok, major, minor, (pEglGetError ? pEglGetError() : -1));
+        if (ok) { dpy = d; break; }
     }
-    if (dpy == EGL_NO_DISPLAY) return NULL;
+    if (dpy == EGL_NO_DISPLAY) { diagLog("attach:FAILED no display"); return NULL; }
 
     if (pEglBindAPI) pEglBindAPI(EGL_OPENGL_ES_API);
 
@@ -455,15 +516,18 @@ static GlAttachment *attachEgl(HWND hwnd) {
     EGLConfig config = NULL;
     EGLint numConfig = 0;
     if (!pEglChooseConfig(dpy, cfgAttribs, &config, 1, &numConfig) || numConfig == 0) {
+        diagLog("attach:FAILED chooseConfig n=%d err=0x%x", numConfig, (pEglGetError ? pEglGetError() : -1));
         return NULL;
     }
 
     HWND surfaceHwnd = createRenderSurface(hwnd);
-    if (!surfaceHwnd) return NULL;
+    if (!surfaceHwnd) { diagLog("attach:FAILED createRenderSurface err=%lu", GetLastError()); return NULL; }
+    diagWindow("attach:child", hwnd, surfaceHwnd);
 
     const EGLint surfAttribs[] = { EGL_NONE };
     EGLSurface surface = pEglCreateWindowSurface(
         dpy, config, (EGLNativeWindowType)surfaceHwnd, surfAttribs);
+    diagLog("attach:windowSurface surface=%p err=0x%x", surface, (pEglGetError ? pEglGetError() : -1));
     if (surface == EGL_NO_SURFACE) {
         DestroyWindow(surfaceHwnd);
         return NULL;
@@ -476,6 +540,7 @@ static GlAttachment *attachEgl(HWND hwnd) {
     if (ctx == EGL_NO_CONTEXT) {
         ctx = pEglCreateContext(dpy, config, EGL_NO_CONTEXT, ctxAttribs2);
     }
+    diagLog("attach:context ctx=%p err=0x%x", ctx, (pEglGetError ? pEglGetError() : -1));
     if (ctx == EGL_NO_CONTEXT) {
         pEglDestroySurface(dpy, surface);
         DestroyWindow(surfaceHwnd);
@@ -483,6 +548,7 @@ static GlAttachment *attachEgl(HWND hwnd) {
     }
 
     if (!pEglMakeCurrent(dpy, surface, surface, ctx)) {
+        diagLog("attach:FAILED makeCurrent err=0x%x", (pEglGetError ? pEglGetError() : -1));
         pEglDestroyContext(dpy, ctx);
         pEglDestroySurface(dpy, surface);
         DestroyWindow(surfaceHwnd);
@@ -511,6 +577,11 @@ static GlAttachment *attachEgl(HWND hwnd) {
     att->scale = 1.0f;
 
     registerHostEgl(hwnd, dpy, ctx, config);
+    {
+        EGLint sw = -1, sh = -1;
+        if (pEglQuerySurface) { pEglQuerySurface(dpy, surface, EGL_WIDTH, &sw); pEglQuerySurface(dpy, surface, EGL_HEIGHT, &sh); }
+        diagLog("attach:ok att=%p surface=%ldx%ld err=0x%x", att, (long)sw, (long)sh, (pEglGetError ? pEglGetError() : -1));
+    }
     return att;
 }
 
@@ -549,6 +620,7 @@ Java_dev_nucleusframework_window_tao_ffi_NativeTaoGlBridge_nativeDetach(
     if (!att) return;
 
     HWND hostHwnd = att->hwnd;
+    diagWindow("detach", att->hwnd, att->surfaceHwnd);
     /* The EGLDisplay is process-wide (shared with overlays); never
      * eglTerminate it here — just drop this window's context + surface. */
     pEglMakeCurrent(att->eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -583,6 +655,7 @@ Java_dev_nucleusframework_window_tao_ffi_NativeTaoGlBridge_nativeResize(
     att->widthPx = (int)widthPx;
     att->heightPx = (int)heightPx;
     att->scale = scale;
+    diagLog("resize att=%p %dx%d scale100=%d", att, (int)widthPx, (int)heightPx, (int)(scale * 100.0f));
     /* Keep the render-surface child glued to the client area. Runs in the
      * same event-dispatch turn as the parent's WM_SIZE (before the next
      * render), so the surface never lags the window visually. */
@@ -619,7 +692,9 @@ Java_dev_nucleusframework_window_tao_ffi_NativeTaoGlBridge_nativeClearPresent(
     float b = (float)( argb        & 0xFF) / 255.0f;
     pglClearColor(r, g, b, a);
     pglClear(NUCLEUS_GL_COLOR_BUFFER_BIT);
-    pEglSwapBuffers(att->eglDisplay, att->eglSurface);
+    EGLBoolean swapOk = pEglSwapBuffers(att->eglDisplay, att->eglSurface);
+    diagLog("clearPresent att=%p argb=%08x swap=%d err=0x%x", att, (unsigned)argb, swapOk, (pEglGetError ? pEglGetError() : -1));
+    diagWindow("clearPresent", att->hwnd, att->surfaceHwnd);
 }
 
 JNIEXPORT void JNICALL
@@ -634,8 +709,26 @@ Java_dev_nucleusframework_window_tao_ffi_NativeTaoGlBridge_nativePresent(
      * EGLContext, see overlay_dcomp.cpp). eglSwapBuffers requires the
      * surface to be current; re-binding when already current is an ANGLE
      * fast-path no-op. */
-    pEglMakeCurrent(att->eglDisplay, att->eglSurface, att->eglSurface, att->eglContext);
-    pEglSwapBuffers(att->eglDisplay, att->eglSurface);
+    static LONG sPresentCount = 0;
+    LONG n = InterlockedIncrement(&sPresentCount);
+    EGLBoolean mcOk = pEglMakeCurrent(att->eglDisplay, att->eglSurface, att->eglSurface, att->eglContext);
+    EGLint mcErr = pEglGetError ? pEglGetError() : -1;
+    EGLBoolean swapOk = pEglSwapBuffers(att->eglDisplay, att->eglSurface);
+    EGLint swapErr = pEglGetError ? pEglGetError() : -1;
+    unsigned int reset = pglGetGraphicsResetStatus ? pglGetGraphicsResetStatus() : 0xFFFFFFFFu;
+    BOOL bad = !mcOk || !swapOk || mcErr != EGL_SUCCESS || swapErr != EGL_SUCCESS
+        || (reset != 0 && reset != 0xFFFFFFFFu);
+    if (n <= 60 || (n % 600) == 0 || bad) {
+        EGLint sw = -1, sh = -1;
+        if (pEglQuerySurface) {
+            pEglQuerySurface(att->eglDisplay, att->eglSurface, EGL_WIDTH, &sw);
+            pEglQuerySurface(att->eglDisplay, att->eglSurface, EGL_HEIGHT, &sh);
+        }
+        diagLog("present#%ld att=%p mc=%d mcErr=0x%x swap=%d swapErr=0x%x reset=0x%x surf=%ldx%ld att=%dx%d%s",
+            n, att, mcOk, mcErr, swapOk, swapErr, reset, (long)sw, (long)sh,
+            att->widthPx, att->heightPx, bad ? " BAD" : "");
+        diagWindow(bad ? "present:BAD" : "present", att->hwnd, att->surfaceHwnd);
+    }
 }
 
 JNIEXPORT void JNICALL
